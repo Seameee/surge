@@ -35,7 +35,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="3.7.5"
+readonly VERSION="3.7.7"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/Seameee/surge"
 readonly SCRIPT_REPO="Seameee/surge"
@@ -597,6 +597,7 @@ get_protocol_name() {
         trojan) echo "Trojan" ;;
         trojan-ws) echo "Trojan-WS" ;;
         anytls) echo "AnyTLS" ;;
+        mieru) echo "Mieru" ;;
         *) echo "$proto" ;;
     esac
 }
@@ -4072,7 +4073,7 @@ XRAY_PROTOCOLS="vless vless-xhttp vless-xhttp-cdn vless-ws vless-ws-notls vmess-
 # 和 Shadowsocks；其他共同协议待兼容性回归完成后再开放。
 SINGBOX_PROTOCOLS="vless trojan ss2022 ss-legacy hy2 tuic anytls"
 # 仍需独立进程的协议 (Snell 等闭源协议)
-STANDALONE_PROTOCOLS="snell snell-v5 snell-v6 snell-shadowtls snell-v5-shadowtls ss2022-shadowtls naive"
+STANDALONE_PROTOCOLS="snell snell-v5 snell-v6 snell-shadowtls snell-v5-shadowtls ss2022-shadowtls naive mieru"
 
 # 协议—内核唯一注册表。格式为以空格分隔的可用内核；第一个为自动推荐值。
 declare -A PROTO_SUPPORTED_CORES PROTO_DEFAULT_CORE
@@ -4145,6 +4146,8 @@ PROTO_SVC[snell-v6]="vless-snell-v6"; PROTO_EXEC[snell-v6]="/usr/local/bin/snell
 
 # 动态命令：运行时从数据库取参数
 PROTO_SVC[naive]="vless-naive"; PROTO_KIND[naive]="naive"
+# Mieru：mita 守护进程以 mita 用户运行，配置通过 mita 命令导入
+PROTO_SVC[mieru]="vless-mieru"; PROTO_KIND[mieru]="mieru"; PROTO_BIN[mieru]="mita"
 
 # ShadowTLS：主服务 shadow-tls + 额外 backend 服务
 for _p in snell-shadowtls snell-v5-shadowtls ss2022-shadowtls; do
@@ -4174,6 +4177,7 @@ declare -A SVC_PROC=(
     [vless-snell-v6]="snell-server-v6"
     [vless-anytls]="anytls-server"
     [vless-naive]="caddy"
+    [vless-mieru]="mita"
     [vless-snell-shadowtls]="shadow-tls"
     [vless-snell-v5-shadowtls]="shadow-tls"
     [vless-ss2022-shadowtls]="shadow-tls"
@@ -6454,16 +6458,41 @@ check_domain_dns() {
 # 端口管理
 #═══════════════════════════════════════════════════════════════════════════════
 
+# 协议在监听端口上使用的传输层：tcp、udp 或 "tcp udp"。
+# 只用 UDP 的协议（Hysteria2、TUIC）可以与只用 TCP 的协议共用同一端口号。
+# 未列出的协议按 TCP+UDP 处理，宁可多报冲突。
+_proto_port_transports() {
+    case "$1" in
+        hy2|tuic) echo "udp" ;;
+        vless|vless-vision|vless-ws|vless-ws-notls|vless-xhttp|vless-xhttp-cdn|vmess-ws|vmess-xhttp|\
+        trojan|trojan-ws|anytls|snell|snell-shadowtls|snell-v5-shadowtls|ss2022-shadowtls|mieru) echo "tcp" ;;
+        *) echo "tcp udp" ;;
+    esac
+}
+
+# 两个协议在同一端口号上是否会抢占同一种传输层
+_proto_ports_clash() {
+    local a b
+    for a in $(_proto_port_transports "$1"); do
+        for b in $(_proto_port_transports "$2"); do
+            [[ "$a" == "$b" ]] && return 0
+        done
+    done
+    return 1
+}
+
 # 检查脚本内部记录的端口占用 (从数据库读取)
+# 用法: is_internal_port_occupied 端口 [协议]；给出协议时，传输层不重叠的协议不算占用
 # 返回 0 表示被占用，1 表示未被占用
 is_internal_port_occupied() {
-    local check_port="$1"
+    local check_port="$1" check_proto="${2:-}"
     
     # 遍历 Xray 协议
     local xray_protos=$(db_list_protocols "xray")
     for proto in $xray_protos; do
         local used_port=$(db_get_field "xray" "$proto" "port")
         if [[ "$used_port" == "$check_port" ]]; then
+            [[ -n "$check_proto" ]] && ! _proto_ports_clash "$check_proto" "$proto" && continue
             echo "$proto"
             return 0
         fi
@@ -6474,6 +6503,7 @@ is_internal_port_occupied() {
     for proto in $singbox_protos; do
         local used_port=$(db_get_field "singbox" "$proto" "port")
         if [[ "$used_port" == "$check_port" ]]; then
+            [[ -n "$check_proto" ]] && ! _proto_ports_clash "$check_proto" "$proto" && continue
             echo "$proto"
             return 0
         fi
@@ -6537,8 +6567,9 @@ recommend_port() {
                 fi
             fi
             ;;
-        vless|vless-xhttp)
+        vless|vless-xhttp|mieru)
             # Reality 协议：伪装特性使其可使用任意端口，默认随机高位端口
+            # Mieru 只能监听 1025-65535，同样使用随机高位端口
             while true; do
                 local p=$(gen_port)
                 if ! is_internal_port_occupied "$p" >/dev/null; then
@@ -6623,6 +6654,10 @@ ask_port() {
             echo -e "  ${D}(Reality 协议伪装能力强，可使用任意端口)${NC}" >&2
             echo -e "  ${C}建议: ${G}$recommend${NC} (随机高位端口)" >&2
             ;;
+        mieru)
+            echo -e "  ${D}(Mieru 仅支持 1025-65535 端口，使用 TCP)${NC}" >&2
+            echo -e "  ${C}建议: ${G}$recommend${NC} (随机高位端口)" >&2
+            ;;
         vless-vision|trojan)
             if [[ "$recommend" == "443" ]]; then
                 echo -e "  ${C}建议: ${G}443${NC} (标准 HTTPS 端口)" >&2
@@ -6665,6 +6700,11 @@ ask_port() {
             _err "无效端口: $custom_port" >&2
             _warn "端口必须是 1-65535 之间的数字" >&2
             continue # 跳过本次循环，让用户重输
+        fi
+
+        if [[ "$protocol" == "mieru" && $custom_port -lt 1025 ]]; then
+            _err "Mieru 不支持 1025 以下的端口" >&2
+            continue
         fi
         
         # 0.1 检查是否使用了系统保留端口
@@ -6710,9 +6750,14 @@ ask_port() {
             fi
         fi
         
-        # 2. 检查系统端口占用 (Nginx 等外部程序)
+        # 2. 检查系统端口占用 (Nginx 等外部程序)，只检查本协议会用到的传输层
         # 使用正则匹配：端口号后跟非数字字符（空格、tab、冒号等）
-        if ss -tuln 2>/dev/null | grep -Eq ":${custom_port}[^0-9]" || netstat -tuln 2>/dev/null | grep -Eq ":${custom_port}[^0-9]"; then
+        local ss_flags="-tuln"
+        case "$(_proto_port_transports "$protocol")" in
+            udp) ss_flags="-uln" ;;
+            tcp) ss_flags="-tln" ;;
+        esac
+        if ss "$ss_flags" 2>/dev/null | grep -Eq ":${custom_port}[^0-9]" || netstat "$ss_flags" 2>/dev/null | grep -Eq ":${custom_port}[^0-9]"; then
             # 覆盖模式：如果是被覆盖的端口，允许使用（服务正在运行是正常的）
             if [[ "$INSTALL_MODE" == "replace" && "$custom_port" == "$REPLACE_PORT" ]]; then
                 echo "$custom_port"
@@ -6818,6 +6863,8 @@ check_port_conflict() {
     # 检查 xray 协议
     for proto in $(db_list_protocols "xray"); do
         [[ "$proto" == "$current_protocol" && "$current_core" == "xray" ]] && continue
+        # TCP 与 UDP 互不占用（例如 Hysteria2 可与 VLESS 使用同一端口号）
+        _proto_ports_clash "$current_protocol" "$proto" || continue
         
         local ports=$(db_list_ports "xray" "$proto")
         if echo "$ports" | grep -q "^${check_port}$"; then
@@ -6829,6 +6876,8 @@ check_port_conflict() {
     # 检查 singbox 协议
     for proto in $(db_list_protocols "singbox"); do
         [[ "$proto" == "$current_protocol" && "$current_core" == "singbox" ]] && continue
+        # TCP 与 UDP 互不占用（例如 Hysteria2 可与 VLESS 使用同一端口号）
+        _proto_ports_clash "$current_protocol" "$proto" || continue
         
         local ports=$(db_list_ports "singbox" "$proto")
         if echo "$ports" | grep -q "^${check_port}$"; then
@@ -7424,11 +7473,13 @@ _can_gen_qr() {
 
 # 生成各协议分享链接
 gen_hy2_link() {
-    local ip="$1" port="$2" password="$3" sni="$4" country="${5:-}"
+    local ip="$1" port="$2" password="$3" sni="$4" country="${5:-}" obfs_password="${6:-}"
     local ip_suffix=$(get_ip_suffix "$ip")
     local name="${country:+${country}-}Hysteria2${ip_suffix:+-${ip_suffix}}"
+    local obfs=""
+    [[ -n "$obfs_password" ]] && obfs="&obfs=salamander&obfs-password=$(urlencode "$obfs_password")"
     # 链接始终使用实际端口，端口跳跃需要客户端手动配置
-    printf '%s\n' "hysteria2://${password}@${ip}:${port}?sni=${sni}&insecure=1#${name}"
+    printf '%s\n' "hysteria2://${password}@${ip}:${port}?sni=${sni}&insecure=1${obfs}#${name}"
 }
 
 gen_trojan_link() {
@@ -7500,6 +7551,23 @@ gen_snell_link() {
     printf '%s\n' "snell://${psk}@${ip}:${port}?${query}#${name}"
 }
 
+# 生成 Surge VLESS 节点行（Surge iOS 6.0.0+ / Mac 6.12.0+）。
+# 有公钥时为 REALITY，否则为 TLS；有 XHTTP 路径时走 XHTTP，否则为 RAW+Vision。
+gen_vless_surge_line() {
+    local name="$1" host="$2" port="$3" uuid="$4" sni="$5" pbk="$6" sid="$7" xhttp_path="${8:-}"
+    local line="$name = vless, $host, $port, username=$uuid"
+    [[ -z "$xhttp_path" ]] && line+=", flow=xtls-rprx-vision"
+    line+=", sni=$sni"
+    if [[ -n "$pbk" ]]; then
+        line+=", reality-public-key=$pbk"
+        [[ -n "$sid" ]] && line+=", reality-short-id=$sid"
+    else
+        line+=", tls=true"
+    fi
+    [[ -n "$xhttp_path" ]] && line+=", xhttp=true, xhttp-path=$xhttp_path"
+    printf '%s\n' "$line"
+}
+
 # 生成 Surge Snell 节点行。Snell v6 的 mode 属于协议握手参数，必须与
 # 服务端配置完全一致；v4/v5 不输出该字段。
 gen_snell_surge_line() {
@@ -7528,6 +7596,15 @@ gen_naive_link() {
     local name="${country:+${country}-}Naive"
     # Shadowrocket HTTP/2 格式，使用域名
     printf '%s\n' "http2://${username}:${password}@${host}:${port}#${name}"
+}
+
+# Mieru 简单分享链接（mierus://），mihomo 和 mieru 客户端可导入
+gen_mieru_link() {
+    local ip="$1" port="$2" username="$3" password="$4" country="${5:-}"
+    local ip_suffix=$(get_ip_suffix "$ip")
+    local name="${country:+${country}-}Mieru${ip_suffix:+-${ip_suffix}}"
+    [[ "$ip" == *:* && "$ip" != \[* ]] && ip="[$ip]"
+    printf '%s\n' "mierus://$(urlencode "$username"):$(urlencode "$password")@${ip}?mtu=1400&multiplexing=MULTIPLEXING_LOW&port=${port}&profile=$(urlencode "$name")&protocol=TCP"
 }
 
 gen_shadowtls_link() {
@@ -9704,12 +9781,30 @@ _pinned_github_asset_sha256() {
     esac
 }
 
-# 使用 GitHub Release API 提供的 digest；旧发布缺少 digest 时尝试其 checksum 资产。
+# 读取发布页随附的单文件校验（Xray 的 .dgst、常见的 .sha256）。走 github.com 下载地址，不占 API 配额。
+_github_sidecar_sha256() {
+    local asset_url="${1%%\?*}" ext checksum_file expected=""
+    checksum_file=$(mktemp "${TMPDIR:-/tmp}/vless-sidecar.XXXXXX") || return 1
+    for ext in dgst sha256 sha256sum; do
+        curl -fsSL --connect-timeout 10 --max-time 30 -o "$checksum_file" "${asset_url}.${ext}" 2>/dev/null || continue
+        # 只取恰好 64 位的十六进制字段；.dgst 中的 MD5/SHA1/SHA512 长度不同，不会误取。
+        expected=$(awk '{
+            for (i=1; i<=NF; i++) if (length($i) == 64 && $i !~ /[^0-9a-fA-F]/) { print tolower($i); exit }
+        }' "$checksum_file")
+        [[ -n "$expected" ]] && break
+    done
+    rm -f "$checksum_file"
+    [[ -n "$expected" ]] && printf '%s\n' "$expected"
+}
+
+# 使用 GitHub Release API 提供的 digest；旧发布缺少 digest 时尝试其 checksum 资产；
+# API 限流或不可达时改用发布页随附的校验文件。
+# 返回 0 校验通过，1 校验值不一致，2 取不到发布方校验值。
 _verify_github_release_asset() {
     local repo="$1" version="$2" asset_url="$3" file="$4"
     local asset_name="${asset_url%%\?*}"
     asset_name="${asset_name##*/}"
-    local release_json digest expected actual checksum_url checksum_file
+    local release_json="" digest expected actual checksum_url checksum_file
 
     # 固定资产不依赖 GitHub API 是否返回 digest，也避免 API 限流导致误报。
     expected=$(_pinned_github_asset_sha256 "$repo" "$version" "$asset_name" 2>/dev/null || true)
@@ -9718,8 +9813,11 @@ _verify_github_release_asset() {
         release_json=$(curl -fsSL --connect-timeout 10 --max-time 30 \
             "https://api.github.com/repos/${repo}/releases/tags/v${version}" 2>/dev/null) ||
         release_json=$(curl -fsSL --connect-timeout 10 --max-time 30 \
-            "https://api.github.com/repos/${repo}/releases/tags/${version}" 2>/dev/null) || return 1
+            "https://api.github.com/repos/${repo}/releases/tags/${version}" 2>/dev/null) ||
+        release_json=""
+    fi
 
+    if [[ -z "$expected" && -n "$release_json" ]]; then
         digest=$(printf '%s' "$release_json" | jq -r --arg n "$asset_name" \
             '[.assets[]? | select(.name == $n) | .digest // empty][0] // empty' 2>/dev/null)
         if [[ "$digest" == sha256:* ]]; then
@@ -9728,25 +9826,26 @@ _verify_github_release_asset() {
             checksum_url=$(printf '%s' "$release_json" | jq -r '
                 [.assets[]? | select(.name | test("sha256|checksums?"; "i")) | .browser_download_url][0] // empty
             ' 2>/dev/null)
-            [[ -n "$checksum_url" ]] || return 1
-            checksum_file=$(mktemp "${TMPDIR:-/tmp}/vless-checksum.XXXXXX") || return 1
-            if ! curl -fsSL --connect-timeout 10 --max-time 30 -o "$checksum_file" "$checksum_url"; then
+            if [[ -n "$checksum_url" ]] && checksum_file=$(mktemp "${TMPDIR:-/tmp}/vless-checksum.XXXXXX"); then
+                if curl -fsSL --connect-timeout 10 --max-time 30 -o "$checksum_file" "$checksum_url"; then
+                    expected=$(awk -v name="$asset_name" '
+                        index($0, name) {
+                            for (i=1; i<=NF; i++) if ($i ~ /^[0-9a-fA-F]{64}$/) { print tolower($i); exit }
+                        }
+                    ' "$checksum_file")
+                fi
                 rm -f "$checksum_file"
-                return 1
             fi
-            expected=$(awk -v name="$asset_name" '
-                index($0, name) {
-                    for (i=1; i<=NF; i++) if ($i ~ /^[0-9a-fA-F]{64}$/) { print tolower($i); exit }
-                }
-            ' "$checksum_file")
-            rm -f "$checksum_file"
         fi
     fi
+
+    [[ -n "$expected" ]] || expected=$(_github_sidecar_sha256 "$asset_url")
+    [[ -n "$expected" ]] || return 2
 
     actual=$(_sha256_file "$file")
     actual=$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')
     expected=$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')
-    [[ -n "$expected" && -n "$actual" && "$actual" == "$expected" ]]
+    [[ -n "$actual" && "$actual" == "$expected" ]]
 }
 
 _verify_direct_download() {
@@ -9855,11 +9954,19 @@ _install_binary() {
         return 1
     fi
 
-    if ! _verify_github_release_asset "$repo" "$version" "$url" "$tmp/pkg"; then
+    local verify_rc=0
+    _verify_github_release_asset "$repo" "$version" "$url" "$tmp/pkg" || verify_rc=$?
+    if [[ "$verify_rc" != 0 ]]; then
         if [[ "${ALLOW_UNVERIFIED_DOWNLOADS:-0}" != "1" ]]; then
             rm -rf "$tmp"
-            _err "$name 下载包无法通过发布方 SHA-256 校验，已拒绝安装"
-            _warn "仅在你已自行核验来源时，才可临时设置 ALLOW_UNVERIFIED_DOWNLOADS=1"
+            if [[ "$verify_rc" == 2 ]]; then
+                _err "$name 无法获取发布方 SHA-256 校验值，已拒绝安装"
+                _warn "可能是 GitHub API 限流（未登录每小时 60 次）或无法访问 GitHub，请稍后重试"
+                _warn "仅在你已自行核验来源时，才可临时设置 ALLOW_UNVERIFIED_DOWNLOADS=1"
+            else
+                _err "$name 下载包与发布方 SHA-256 不一致，已拒绝安装"
+                _warn "可能是下载不完整或被篡改，请重试；仍不一致时不要跳过校验"
+            fi
             return 1
         fi
         _warn "已按显式设置跳过 $name 的完整性校验"
@@ -9899,6 +10006,12 @@ _install_binary() {
             ;;
         shadowtls)
             install -m 755 "$tmp/pkg" /usr/local/bin/shadow-tls && install_ok=true
+            ;;
+        mita)
+            _archive_paths_safe "$tmp/pkg" tar.gz &&
+            tar -xzf "$tmp/pkg" -C "$tmp/" &&
+            [[ -f "$tmp/mita" && ! -L "$tmp/mita" ]] &&
+            install -m 755 "$tmp/mita" /usr/local/bin/mita && install_ok=true
             ;;
         *)
             _err "未知安装类型: $install_kind"
@@ -12030,6 +12143,7 @@ generate_singbox_config() {
             hy2)
                 local password=$(echo "$cfg" | jq -r '.password // empty')
                 local sni=$(echo "$cfg" | jq -r '.sni // "www.bing.com"')
+                local obfs_password=$(echo "$cfg" | jq -r '.obfs_password // empty')
                 
                 # 智能证书选择：优先使用 ACME 证书，否则使用 hy2 独立自签证书
                 local cert_path="$CFG/certs/hy2/server.crt"
@@ -12053,6 +12167,7 @@ generate_singbox_config() {
                     --arg key "$key_path" \
                     --arg tag "hy2-in-${port}" \
                     --arg listen_addr "$listen_addr" \
+                    --arg obfs "$obfs_password" \
                 '{
                     type: "hysteria2",
                     tag: $tag,
@@ -12067,7 +12182,7 @@ generate_singbox_config() {
                         alpn: ["h3"]
                     },
                     masquerade: "https://www.bing.com"
-                }')
+                } + (if $obfs != "" then {obfs: {type: "salamander", password: $obfs}} else {} end)')
                 ;;
             tuic)
                 local uuid=$(echo "$cfg" | jq -r '.uuid // empty')
@@ -12625,6 +12740,33 @@ install_anytls() {
         anytls
 }
 
+# 安装 Mieru 服务端 mita（官方只提供 amd64 / arm64）
+install_mieru() {
+    local aarch
+    aarch=$(_map_arch "amd64:arm64:") && [[ -n "$aarch" ]] || { _err "Mieru 服务端仅支持 x86_64 和 aarch64"; return 1; }
+    _install_binary "mita" "enfein/mieru" \
+        'https://github.com/enfein/mieru/releases/download/v$version/mita_${version}_linux_${aarch}.tar.gz' \
+        mita "${1:-stable}" "${2:-false}" "${3:-}" || return 1
+    _ensure_mita_user
+}
+
+# mita 守护进程要求存在 mita 用户和组，并使用 /etc/mita、/var/lib/mita、/var/run/mita
+_ensure_mita_user() {
+    if ! id mita >/dev/null 2>&1; then
+        if command -v useradd >/dev/null 2>&1; then
+            useradd --system --no-create-home --user-group --shell /bin/false mita >/dev/null 2>&1
+        else
+            addgroup -S mita >/dev/null 2>&1
+            adduser -S -D -H -G mita -s /bin/false mita >/dev/null 2>&1
+        fi
+    fi
+    id mita >/dev/null 2>&1 || { _err "创建 mita 用户失败"; return 1; }
+    local d
+    for d in /etc/mita /var/lib/mita /var/run/mita; do
+        mkdir -p "$d" && chown mita:mita "$d" && chmod 775 "$d" || { _err "无法准备目录 $d"; return 1; }
+    done
+}
+
 # 安装 ShadowTLS
 install_shadowtls() {
     local aarch=$(_map_arch "x86_64-unknown-linux-musl:aarch64-unknown-linux-musl:armv7-unknown-linux-musleabihf") || { _err "不支持的架构"; return 1; }
@@ -12887,7 +13029,7 @@ gen_vless_xhttp_server_config() {
 # Hysteria2 服务端配置
 gen_hy2_server_config() {
     local password="$1" port="$2" sni="${3:-bing.com}"
-    local hop_enable="${4:-0}" hop_start="${5:-20000}" hop_end="${6:-50000}"
+    local hop_enable="${4:-0}" hop_start="${5:-20000}" hop_end="${6:-50000}" obfs_password="${7:-}"
     mkdir -p "$CFG"
     
     # 生成自签证书（Sing-box 使用）
@@ -12927,14 +13069,16 @@ gen_hy2_server_config() {
     # 写入数据库（Sing-box 从数据库读取配置生成 singbox.json）
     register_protocol "hy2" "$(build_config \
         password "$password" port "$port" sni "$sni" \
-        hop_enable "$hop_enable" hop_start "$hop_start" hop_end "$hop_end")"
+        hop_enable "$hop_enable" hop_start "$hop_start" hop_end "$hop_end" \
+        obfs_password "$obfs_password")"
     
     # 保存 join 信息
     local extra_lines=()
     [[ "$hop_enable" == "1" ]] && extra_lines=("" "# 端口跳跃已启用" "# 客户端请手动将端口改为: ${hop_start}-${hop_end}")
     
-    _save_join_info "hy2" "HY2|%s|$port|$password|$sni" \
-        gen_hy2_link "%s" "$port" "$password" "$sni" --extra "${extra_lines[@]}"
+    [[ -n "$obfs_password" ]] && extra_lines+=("" "# 已启用 Salamander 混淆，客户端需填写混淆密码: ${obfs_password}")
+    _save_join_info "hy2" "HY2|%s|$port|$password|$sni${obfs_password:+|$obfs_password}" \
+        gen_hy2_link "%s" "$port" "$password" "$sni" "" "$obfs_password" --extra "${extra_lines[@]}"
     cp "$CFG/hy2.join" "$CFG/join.txt" 2>/dev/null
     echo "server" > "$CFG/role"
 }
@@ -13264,6 +13408,49 @@ gen_anytls_server_config() {
         gen_anytls_link "%s" "$port" "$password" "$sni"
     cp "$CFG/anytls.join" "$CFG/join.txt" 2>/dev/null
     echo "server" > "$CFG/role"
+}
+
+# Mieru 服务端配置：生成 mita 配置 JSON 与导入脚本，由服务启动后执行导入
+gen_mieru_server_config() {
+    local username="$1" password="$2" port="$3"
+    mkdir -p "$CFG"
+    local tmpcfg="$CFG/mieru.json.tmp"
+    jq -n --arg user "$username" --arg pass "$password" --argjson port "$port" '{
+        portBindings: [{port: $port, protocol: "TCP"}],
+        users: [{name: $user, password: $pass}],
+        loggingLevel: "WARN",
+        mtu: 1400
+    }' > "$tmpcfg" && chmod 600 "$tmpcfg" && mv -f "$tmpcfg" "$CFG/mieru.json" || {
+        rm -f "$tmpcfg"; _err "生成 Mieru 配置失败"; return 1
+    }
+    gen_mieru_apply_script || return 1
+
+    register_protocol "mieru" "$(build_config username "$username" password "$password" port "$port")"
+    _save_join_info "mieru" "MIERU|%s|$port|$username|$password" \
+        gen_mieru_link "%s" "$port" "$username" "$password"
+    cp "$CFG/mieru.join" "$CFG/join.txt" 2>/dev/null
+    echo "server" > "$CFG/role"
+}
+
+# mita 的代理配置保存在 /etc/mita，需要守护进程运行后用 mita 命令导入。
+# 每次服务启动后都重新导入一次，保证 $CFG/mieru.json 为唯一配置来源。
+gen_mieru_apply_script() {
+    cat > "$CFG/mieru-apply.sh" << EOF
+#!/bin/sh
+# 由 vless-server.sh 生成：把 $CFG/mieru.json 导入 mita 并启动代理
+mita=/usr/local/bin/mita
+i=0
+until \$mita status >/dev/null 2>&1; do
+    i=\$((i + 1))
+    [ "\$i" -ge 30 ] && { echo "mita 守护进程未就绪" >&2; exit 1; }
+    sleep 1
+done
+\$mita replace config "$CFG/mieru.json" || exit 1
+\$mita stop >/dev/null 2>&1 || true
+\$mita start || exit 1
+\$mita status 2>&1 | grep -q RUNNING
+EOF
+    chmod 700 "$CFG/mieru-apply.sh"
 }
 
 # NaïveProxy 服务端配置
@@ -13884,6 +14071,16 @@ create_service() {
             exec_cmd="/usr/local/bin/caddy run --config $CFG/Caddyfile"
             exec_name="caddy"
             ;;
+        mieru)
+            _need_cfg "mieru" "Mieru" || return 1
+            [[ -f "$CFG/mieru.json" ]] || { _err "Mieru 配置文件不存在"; return 1; }
+            [[ -f "$CFG/mieru-apply.sh" ]] || gen_mieru_apply_script || return 1
+            _ensure_mita_user || return 1
+            _write_mieru_service "$service_name" || return 1
+            create_watchdog_service
+            [[ "$DISTRO" == "alpine" ]] || systemctl daemon-reload 2>/dev/null
+            return 0
+            ;;
         shadowtls)
             _need_cfg "$protocol" "$protocol" || return 1
             local cfg_core=$(_get_proto_core "$protocol")
@@ -14009,6 +14206,50 @@ EOF
 }
 
 
+# Mieru 服务：mita 守护进程以 mita 用户运行，启动后由 root 执行导入脚本加载配置
+_write_mieru_service() {
+    local name="$1"
+    if [[ "$DISTRO" == "alpine" ]]; then
+        cat >"/etc/init.d/${name}" <<EOF
+#!/sbin/openrc-run
+name="Proxy Server (mieru)"
+command="/usr/local/bin/mita"
+command_args="run"
+command_user="mita:mita"
+command_background="yes"
+pidfile="/run/${name}.pid"
+export MITA_LOG_NO_TIMESTAMP=true
+depend() { need net localmount; after firewall; }
+start_pre() { mkdir -p /var/run/mita && chown mita:mita /var/run/mita && chmod 775 /var/run/mita; }
+start_post() { /bin/sh "$CFG/mieru-apply.sh"; }
+EOF
+        chmod +x "/etc/init.d/${name}"
+    else
+        cat >"/etc/systemd/system/${name}.service" <<EOF
+[Unit]
+Description=Proxy Server (mieru)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mita
+Group=mita
+Environment=MITA_LOG_NO_TIMESTAMP=true
+ExecStartPre=+/bin/mkdir -p /var/run/mita
+ExecStartPre=+/bin/chown mita:mita /var/run/mita
+ExecStartPre=+/bin/chmod 775 /var/run/mita
+ExecStart=/usr/local/bin/mita run
+ExecStartPost=+/bin/sh $CFG/mieru-apply.sh
+Restart=always
+RestartSec=3
+LimitNOFILE=51200
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    fi
+}
 
 svc() { # svc action service_name
     local action="$1" name="$2"
@@ -20477,7 +20718,7 @@ show_all_share_links() {
                     vmess-ws) link=$(gen_vmess_ws_link "$ipv4" "$display_port" "$uuid" "$sni" "$path" "$country_code") ;;
                     ss2022) link=$(gen_ss2022_link "$ipv4" "$display_port" "$method" "$password" "$country_code") ;;
                     ss-legacy) link=$(gen_ss_legacy_link "$ipv4" "$display_port" "$method" "$password" "$country_code") ;;
-                    hy2) link=$(gen_hy2_link "$ipv4" "$display_port" "$password" "$sni" "$country_code") ;;
+                    hy2) link=$(gen_hy2_link "$ipv4" "$display_port" "$password" "$sni" "$country_code" "$(echo "$cfg" | jq -r '.obfs_password // empty')") ;;
                     trojan) link=$(gen_trojan_link "$ipv4" "$display_port" "$password" "$sni" "$country_code") ;;
                     trojan-ws) link=$(gen_trojan_ws_link "$ipv4" "$display_port" "$password" "$sni" "$path" "$country_code") ;;
                     snell) link=$(gen_snell_link "$ipv4" "$display_port" "$psk" "$version" "$country_code") ;;
@@ -20486,6 +20727,7 @@ show_all_share_links() {
                     tuic) link=$(gen_tuic_link "$ipv4" "$display_port" "$uuid" "$password" "$sni" "$country_code") ;;
                     anytls) link=$(gen_anytls_link "$ipv4" "$display_port" "$password" "$sni" "$country_code") ;;
                     naive) link=$(gen_naive_link "$domain" "$display_port" "$username" "$password" "$country_code") ;;
+                    mieru) link=$(gen_mieru_link "$ipv4" "$display_port" "$username" "$password" "$country_code") ;;
                     socks) link=$(gen_socks_link "$ipv4" "$display_port" "$username" "$password" "$country_code") ;;
                     # ShadowTLS 组合协议：没有标准分享链接，显示 Surge/Loon 配置
                     snell-shadowtls)
@@ -20529,7 +20771,7 @@ show_all_share_links() {
                     vmess-ws) link=$(gen_vmess_ws_link "$ip6" "$display_port" "$uuid" "$sni" "$path" "$country_code") ;;
                     ss2022) link=$(gen_ss2022_link "$ip6" "$display_port" "$method" "$password" "$country_code") ;;
                     ss-legacy) link=$(gen_ss_legacy_link "$ip6" "$display_port" "$method" "$password" "$country_code") ;;
-                    hy2) link=$(gen_hy2_link "$ip6" "$display_port" "$password" "$sni" "$country_code") ;;
+                    hy2) link=$(gen_hy2_link "$ip6" "$display_port" "$password" "$sni" "$country_code" "$(echo "$cfg" | jq -r '.obfs_password // empty')") ;;
                     trojan) link=$(gen_trojan_link "$ip6" "$display_port" "$password" "$sni" "$country_code") ;;
                     trojan-ws) link=$(gen_trojan_ws_link "$ip6" "$display_port" "$password" "$sni" "$path" "$country_code") ;;
                     snell) link=$(gen_snell_link "$ip6" "$display_port" "$psk" "$version" "$country_code") ;;
@@ -20538,6 +20780,7 @@ show_all_share_links() {
                     tuic) link=$(gen_tuic_link "$ip6" "$display_port" "$uuid" "$password" "$sni" "$country_code") ;;
                     anytls) link=$(gen_anytls_link "$ip6" "$display_port" "$password" "$sni" "$country_code") ;;
                     naive) ;; # NaïveProxy 使用域名，不需要 IPv6 链接
+                    mieru) link=$(gen_mieru_link "$ip6" "$display_port" "$username" "$password" "$country_code") ;;
                     socks) link=$(gen_socks_link "$ip6" "$display_port" "$username" "$password" "$country_code") ;;
                     # ShadowTLS 组合协议 IPv6：没有标准分享链接，显示 Surge/Loon 配置
                     snell-shadowtls)
@@ -20744,6 +20987,9 @@ show_single_protocol_info() {
                 echo -e "  公钥: ${G}$public_key${NC}"
                 echo -e "  SNI: ${G}$sni${NC}  ShortID: ${G}$short_id${NC}"
                 echo ""
+                echo -e "  ${Y}Surge 配置 (iOS 6.0.0+ / Mac 6.12.0+):${NC}"
+                echo -e "  ${C}$(gen_vless_surge_line "${country_code}-Vless-Reality" "$config_ip" "$display_port" "$uuid" "$sni" "$public_key" "$short_id")${NC}"
+                echo ""
                 echo -e "  ${Y}Loon 配置:${NC}"
                 echo -e "  ${C}${country_code}-Vless-Reality = VLESS, ${config_ip}, ${display_port}, \"${uuid}\", transport=tcp, flow=xtls-rprx-vision, public-key=\"${public_key}\", short-id=${short_id}, udp=true, over-tls=true, sni=${sni}${NC}"
             fi
@@ -20754,7 +21000,10 @@ show_single_protocol_info() {
             echo -e "  SNI: ${G}$sni${NC}  ShortID: ${G}$short_id${NC}"
             echo -e "  Path: ${G}$path${NC}"
             echo ""
-            echo -e "  ${D}注: Loon/Surge 暂不支持 XHTTP 传输，请使用分享链接导入 Shadowrocket${NC}"
+            echo -e "  ${Y}Surge 配置 (iOS 6.0.0+ / Mac 6.12.0+):${NC}"
+            echo -e "  ${C}$(gen_vless_surge_line "${country_code}-Vless-XHTTP" "$config_ip" "$display_port" "$uuid" "$sni" "$public_key" "$short_id" "${path:-/}")${NC}"
+            echo ""
+            echo -e "  ${D}注: Loon 暂不支持 XHTTP 传输，请使用 Surge 或分享链接导入 Shadowrocket${NC}"
             ;;
         vless-xhttp-cdn)
             local domain=$(echo "$cfg" | jq -r '.domain // empty')
@@ -20767,7 +21016,10 @@ show_single_protocol_info() {
             echo -e "  ${Y}客户端配置:${NC}"
             echo -e "  ${C}地址=${domain}, 端口=443, TLS=开启${NC}"
             echo ""
-            echo -e "  ${D}注: Loon/Surge 暂不支持 XHTTP 传输，请使用分享链接导入 Shadowrocket${NC}"
+            echo -e "  ${Y}Surge 配置 (iOS 6.0.0+ / Mac 6.12.0+):${NC}"
+            echo -e "  ${C}$(gen_vless_surge_line "${country_code}-Vless-XHTTP-CDN" "$domain" 443 "$uuid" "$domain" "" "" "${path:-/}")${NC}"
+            echo ""
+            echo -e "  ${D}注: Loon 暂不支持 XHTTP 传输，请使用 Surge 或分享链接导入 Shadowrocket${NC}"
             ;;
         vless-vision)
             echo -e "  UUID: ${G}$uuid${NC}"
@@ -20858,17 +21110,26 @@ show_single_protocol_info() {
             echo -e "  ${C}${country_code}-SS = Shadowsocks, ${config_ip}, ${display_port}, ${method}, \"${password}\", udp=true${NC}"
             ;;
         hy2)
+            local obfs_password=$(echo "$cfg" | jq -r '.obfs_password // empty')
+            local surge_obfs="" loon_obfs=""
+            if [[ -n "$obfs_password" ]]; then
+                surge_obfs=", salamander-password=${obfs_password}"
+                loon_obfs=", salamander-password=${obfs_password}"
+            fi
             echo -e "  密码: ${G}$password${NC}"
             echo -e "  SNI: ${G}$sni${NC}"
             if [[ "$hop_enable" == "1" ]]; then
                 echo -e "  端口跳跃: ${G}${hop_start}-${hop_end}${NC}"
             fi
+            if [[ -n "$obfs_password" ]]; then
+                echo -e "  混淆: ${G}Salamander${NC}  混淆密码: ${G}$obfs_password${NC}"
+            fi
             echo ""
-            echo -e "  ${Y}Surge 配置:${NC}"
-            echo -e "  ${C}${country_code}-Hysteria2 = hysteria2, ${config_ip}, ${display_port}, password=${password}, sni=${sni}, skip-cert-verify=true${NC}"
+            echo -e "  ${Y}Surge 配置:${NC}${obfs_password:+ ${D}(Salamander 需 Surge Mac 6.4.3+)${NC}}"
+            echo -e "  ${C}${country_code}-Hysteria2 = hysteria2, ${config_ip}, ${display_port}, password=${password}, sni=${sni}, skip-cert-verify=true${surge_obfs}${NC}"
             echo ""
             echo -e "  ${Y}Loon 配置:${NC}"
-            echo -e "  ${C}${country_code}-Hysteria2 = Hysteria2, ${config_ip}, ${display_port}, \"${password}\", udp=true, sni=${sni}, skip-cert-verify=true${NC}"
+            echo -e "  ${C}${country_code}-Hysteria2 = Hysteria2, ${config_ip}, ${display_port}, \"${password}\", udp=true, sni=${sni}, skip-cert-verify=true${loon_obfs}${NC}"
             echo ""
             echo -e "  ${Y}Clash Meta 配置:${NC}"
             echo -e "  ${C}- name: ${country_code}-Hysteria2${NC}"
@@ -20878,6 +21139,10 @@ show_single_protocol_info() {
             echo -e "  ${C}  password: ${password}${NC}"
             echo -e "  ${C}  sni: ${sni}${NC}"
             echo -e "  ${C}  skip-cert-verify: true${NC}"
+            if [[ -n "$obfs_password" ]]; then
+                echo -e "  ${C}  obfs: salamander${NC}"
+                echo -e "  ${C}  obfs-password: \"${obfs_password}\"${NC}"
+            fi
             ;;
         trojan)
             echo -e "  密码: ${G}$password${NC}"
@@ -20924,6 +21189,25 @@ show_single_protocol_info() {
             echo ""
             echo -e "  ${Y}Shadowrocket (HTTP/2):${NC}"
             echo -e "  ${C}http2://${username}:${password}@${domain}:${display_port}${NC}"
+            ;;
+        mieru)
+            echo -e "  用户名: ${G}$username${NC}"
+            echo -e "  密码: ${G}$password${NC}"
+            echo -e "  传输: ${G}TCP${NC}"
+            echo ""
+            echo -e "  ${Y}Clash Meta (mihomo) 配置:${NC}"
+            echo -e "  ${C}- name: ${country_code}-Mieru${NC}"
+            echo -e "  ${C}  type: mieru${NC}"
+            local mieru_server="${config_ip#[}"; mieru_server="${mieru_server%]}"
+            echo -e "  ${C}  server: ${mieru_server}${NC}"
+            echo -e "  ${C}  port: ${display_port}${NC}"
+            echo -e "  ${C}  transport: TCP${NC}"
+            echo -e "  ${C}  udp: true${NC}"
+            echo -e "  ${C}  username: \"${username}\"${NC}"
+            echo -e "  ${C}  password: \"${password}\"${NC}"
+            echo -e "  ${C}  multiplexing: MULTIPLEXING_LOW${NC}"
+            echo ""
+            echo -e "  ${D}Surge、Loon、sing-box、v2rayN 暂不支持 Mieru，请使用 mihomo 内核客户端或 Mieru 官方客户端${NC}"
             ;;
         snell-shadowtls)
             echo -e "  PSK: ${G}$psk${NC}"
@@ -21079,8 +21363,9 @@ show_single_protocol_info() {
                 join_code=$(echo "SS|${ip_addr}|${link_port}|${method}|${password}" | base64 -w 0)
                 ;;
             hy2)
-                link=$(gen_hy2_link "$ip_addr" "$link_port" "$password" "$sni" "$country_code")
-                join_code=$(echo "HY2|${ip_addr}|${link_port}|${password}|${sni}" | base64 -w 0)
+                local obfs_password=$(echo "$cfg" | jq -r '.obfs_password // empty')
+                link=$(gen_hy2_link "$ip_addr" "$link_port" "$password" "$sni" "$country_code" "$obfs_password")
+                join_code=$(echo "HY2|${ip_addr}|${link_port}|${password}|${sni}${obfs_password:+|${obfs_password}}" | base64 -w 0)
                 ;;
             trojan)
                 link=$(gen_trojan_link "$ip_addr" "$link_port" "$password" "$sni" "$country_code")
@@ -21124,6 +21409,10 @@ show_single_protocol_info() {
                 local domain=$(echo "$cfg" | jq -r '.domain // empty')
                 link=$(gen_naive_link "$domain" "$link_port" "$username" "$password" "$country_code")
                 join_code=$(echo "NAIVE|${domain}|${link_port}|${username}|${password}" | base64 -w 0)
+                ;;
+            mieru)
+                link=$(gen_mieru_link "$ip_addr" "$link_port" "$username" "$password" "$country_code")
+                join_code=$(echo "MIERU|${ip_addr}|${link_port}|${username}|${password}" | base64 -w 0)
                 ;;
             socks)
                 local use_tls=$(echo "$cfg" | jq -r '.tls // "false"')
@@ -21739,6 +22028,7 @@ uninstall_specific_protocol() {
             snell-shadowtls) rm -f "$CFG/snell-shadowtls.conf" ;;
             snell-v5-shadowtls) rm -f "$CFG/snell-v5-shadowtls.conf" ;;
             ss2022-shadowtls) rm -f "$CFG/ss2022-shadowtls-backend.json" ;;
+            mieru) rm -f "$CFG/mieru.json" "$CFG/mieru-apply.sh"; rm -rf /etc/mita /var/lib/mita /var/run/mita ;;
         esac
         
         # 删除服务文件
@@ -21968,7 +22258,9 @@ do_uninstall() {
     find "$CFG" -name "*.join" -delete 2>/dev/null
     find "$CFG" -name "*.yaml" -delete 2>/dev/null
     find "$CFG" -name "*.conf" -delete 2>/dev/null
-    rm -f "$CFG/installed_protocols" 2>/dev/null
+    rm -f "$CFG/installed_protocols" "$CFG/mieru-apply.sh" 2>/dev/null
+    # Mieru 的 mita 配置（含用户密码）保存在 /etc/mita
+    rm -rf /etc/mita /var/lib/mita /var/run/mita 2>/dev/null
     
     # 如果没有证书，删除整个目录
     if [[ ! -d "$CFG/certs" ]]; then
@@ -21994,11 +22286,11 @@ do_uninstall() {
     echo ""
     echo -e "  ${Y}已保留的内容:${NC}"
     echo -e "  • 软件包: xray, sing-box, snell-server"
-    echo -e "  • 软件包: anytls-server, shadow-tls, caddy"
+    echo -e "  • 软件包: anytls-server, shadow-tls, caddy, mita"
     echo -e "  • ${G}域名证书: 下次安装将自动复用，无需重新申请${NC}"
     echo ""
     echo -e "  ${C}如需完全删除软件包，请执行:${NC}"
-    echo -e "  ${G}rm -f /usr/local/bin/{xray,sing-box,snell-server*,anytls-*,shadow-tls,caddy}${NC}"
+    echo -e "  ${G}rm -f /usr/local/bin/{xray,sing-box,snell-server*,anytls-*,shadow-tls,caddy,mita}${NC}"
     echo ""
     echo -e "  ${C}如需删除证书，请执行:${NC}"
     echo -e "  ${G}rm -rf $CFG/certs $CFG/cert_domain${NC}"
@@ -22066,13 +22358,14 @@ select_protocol() {
     _item "13" "AnyTLS"
     _item "14" "TUIC v5"
     _item "15" "NaïveProxy"
+    _item "16" "Mieru ${D}(mihomo / Clash Meta)${NC}"
     _item "0" "返回"
     echo ""
     echo -e "  ${D}提示: 5/6 使用 8443 端口时，3/4 可作为回落共用${NC}"
     echo ""
     
     while true; do
-        read -rp "  选择协议 [0-15]: " choice
+        read -rp "  选择协议 [0-16]: " choice
         case $choice in
             0) SELECTED_PROTOCOL=""; return 1 ;;
             1) select_vless_mode || return 1; break ;;
@@ -22090,6 +22383,7 @@ select_protocol() {
             13) SELECTED_PROTOCOL="anytls"; break ;;
             14) SELECTED_PROTOCOL="tuic"; break ;;
             15) SELECTED_PROTOCOL="naive"; break ;;
+            16) SELECTED_PROTOCOL="mieru"; break ;;
             *) _err "无效选择" ;;
         esac
     done
@@ -22225,6 +22519,7 @@ do_install_server() {
                 snell-shadowtls) rm -f "$CFG/snell-shadowtls.conf" ;;
                 snell-v5-shadowtls) rm -f "$CFG/snell-v5-shadowtls.conf" ;;
                 ss2022-shadowtls) rm -f "$CFG/ss2022-shadowtls-backend.json" ;;
+                mieru) rm -f "$CFG/mieru.json" "$CFG/mieru-apply.sh"; rm -rf /etc/mita /var/lib/mita /var/run/mita ;;
             esac
             
             # 删除服务文件
@@ -22367,6 +22662,9 @@ do_install_server() {
             ;;
         naive)
             install_naive || { _err "NaïveProxy 安装失败"; _pause; return 1; }
+            ;;
+        mieru)
+            install_mieru || { _err "Mieru 安装失败"; _pause; return 1; }
             ;;
       esac
     fi
@@ -23136,6 +23434,19 @@ do_install_server() {
                 echo -e "  ${D}已选择：不启用端口跳跃${NC}"
             fi
 
+            echo ""
+            echo -e "  ${W}Salamander 混淆${NC}"
+            echo -e "  ${D}说明：把 QUIC 流量混淆成随机字节，可应对针对 QUIC 的封锁；客户端必须填写相同的混淆密码。${NC}"
+            echo -e "  ${D}启用后不再像普通 HTTP/3 网站，网页伪装失效。客户端：Surge Mac 6.4.3+、Loon、Clash Meta (mihomo) 等。${NC}"
+            local obfs_password=""
+            read -rp "  是否启用 Salamander 混淆? [y/N]: " obfs_ans
+            if [[ "$obfs_ans" =~ ^[yY]$ ]]; then
+                obfs_password=$(ask_password 16 "混淆密码")
+                echo -e "  ${C}已启用 Salamander 混淆${NC}"
+            else
+                echo -e "  ${D}已选择：不启用混淆${NC}"
+            fi
+
             _line
             echo ""
             read -rp "  确认安装? [Y/n]: " confirm
@@ -23143,7 +23454,7 @@ do_install_server() {
 
             _info "生成配置..."
             # ★改：把 hop 参数传进去
-            gen_hy2_server_config "$password" "$port" "$final_sni" "$hop_enable" "$hop_start" "$hop_end"
+            gen_hy2_server_config "$password" "$port" "$final_sni" "$hop_enable" "$hop_start" "$hop_end" "$obfs_password"
             ;;
         trojan)
             local password=$(ask_password 16 "Trojan密码")
@@ -23572,6 +23883,26 @@ do_install_server() {
             
             _info "生成配置..."
             gen_naive_server_config "$username" "$password" "$port" "$domain"
+            ;;
+        mieru)
+            local username=$(ask_password 8 "Mieru用户名")
+            local password=$(ask_password 16 "Mieru密码")
+
+            echo ""
+            _line
+            echo -e "  ${C}Mieru 配置${NC}"
+            _line
+            echo -e "  端口: ${G}$port${NC} ${D}(TCP)${NC}"
+            echo -e "  用户名: ${G}$username${NC}"
+            echo -e "  密码: ${G}$password${NC}"
+            echo -e "  ${D}客户端: mihomo / Clash Meta、Mieru 官方客户端；Surge、sing-box、v2rayN 不支持${NC}"
+            _line
+            echo ""
+            read -rp "  确认安装? [Y/n]: " confirm
+            [[ "$confirm" =~ ^[nN]$ ]] && return
+
+            _info "生成配置..."
+            gen_mieru_server_config "$username" "$password" "$port" || { _pause; return 1; }
             ;;
     esac
     
@@ -25237,7 +25568,7 @@ gen_v2ray_sub() {
                     [[ -n "$server_ip" ]] && link=$(gen_ss_legacy_link "$server_ip" "$actual_port" "$method" "$password" "$country_code")
                     ;;
                 hy2)
-                    [[ -n "$server_ip" ]] && link=$(gen_hy2_link "$server_ip" "$actual_port" "$password" "$sni" "$country_code")
+                    [[ -n "$server_ip" ]] && link=$(gen_hy2_link "$server_ip" "$actual_port" "$password" "$sni" "$country_code" "$(echo "$cfg" | jq -r '.obfs_password // empty')")
                     ;;
                 tuic)
                     [[ -n "$server_ip" ]] && link=$(gen_tuic_link "$server_ip" "$actual_port" "$uuid" "$password" "$sni" "$country_code")
@@ -25449,6 +25780,7 @@ gen_clash_sub() {
     udp: true"
                 ;;
             hy2)
+                local obfs_password=$(echo "$cfg" | jq -r '.obfs_password // empty')
                 [[ -n "$server_ip" ]] && proxy="  - name: \"$name\"
     type: hysteria2
     server: \"$server_ip\"
@@ -25456,6 +25788,9 @@ gen_clash_sub() {
     password: $password
     sni: $sni
     skip-cert-verify: true"
+                [[ -n "$proxy" && -n "$obfs_password" ]] && proxy+="
+    obfs: salamander
+    obfs-password: \"$obfs_password\""
                 ;;
             tuic)
                 [[ -n "$server_ip" ]] && proxy="  - name: \"$name\"
@@ -25478,6 +25813,17 @@ gen_clash_sub() {
     password: $password
     sni: $sni
     skip-cert-verify: true"
+                ;;
+            mieru)
+                [[ -n "$server_ip" ]] && proxy="  - name: \"$name\"
+    type: mieru
+    server: \"$server_ip\"
+    port: $port
+    transport: TCP
+    udp: true
+    username: \"$username\"
+    password: \"$password\"
+    multiplexing: MULTIPLEXING_LOW"
                 ;;
             esac
             
@@ -25574,11 +25920,30 @@ gen_surge_sub() {
             local version=$(echo "$cfg" | jq -r '.version // empty')
             local snell_mode=$(echo "$cfg" | jq -r '.mode // "default"')
             local snell_tfo=$(echo "$cfg" | jq -r '.tfo // "true"')
+            local public_key=$(echo "$cfg" | jq -r '.public_key // empty')
+            local short_id=$(echo "$cfg" | jq -r '.short_id // empty')
+            local path=$(echo "$cfg" | jq -r '.path // empty')
+            local domain=$(echo "$cfg" | jq -r '.domain // empty')
+            local security_mode=$(echo "$cfg" | jq -r '.security_mode // "reality"')
             
             local name="${country_code}-$(get_protocol_name $protocol)-${ip_suffix}"
             local proxy=""
             
             case "$protocol" in
+                vless)
+                    # VLESS+Encryption 模式没有 REALITY 公钥，不生成 REALITY 节点。
+                    [[ -n "$server_ip" && "$security_mode" != "encryption" ]] &&
+                        proxy=$(gen_vless_surge_line "$name" "$server_ip" "$port" "$uuid" "$sni" "$public_key" "$short_id")
+                    ;;
+                vless-xhttp)
+                    [[ -n "$server_ip" ]] &&
+                        proxy=$(gen_vless_surge_line "$name" "$server_ip" "$port" "$uuid" "$sni" "$public_key" "$short_id" "${path:-/}")
+                    ;;
+                vless-xhttp-cdn)
+                    # 经 CDN 和本机 Nginx TLS 接入，地址为域名、端口固定 443。
+                    [[ -n "$domain" ]] &&
+                        proxy=$(gen_vless_surge_line "$name" "$domain" 443 "$uuid" "$domain" "" "" "${path:-/}")
+                    ;;
                 trojan)
                     [[ -n "$server_ip" ]] && proxy="$name = trojan, $server_ip, $port, password=$password, sni=$sni, skip-cert-verify=true"
                     ;;
@@ -25589,7 +25954,8 @@ gen_surge_sub() {
                     [[ -n "$server_ip" ]] && proxy="$name = ss, $server_ip, $port, encrypt-method=$method, password=$password"
                     ;;
                 hy2)
-                    [[ -n "$server_ip" ]] && proxy="$name = hysteria2, $server_ip, $port, password=$password, sni=$sni, skip-cert-verify=true"
+                    local obfs_password=$(echo "$cfg" | jq -r '.obfs_password // empty')
+                    [[ -n "$server_ip" ]] && proxy="$name = hysteria2, $server_ip, $port, password=$password, sni=$sni, skip-cert-verify=true${obfs_password:+, salamander-password=$obfs_password}"
                     ;;
                 tuic)
                     [[ -n "$server_ip" ]] && proxy="$name = tuic, $server_ip, $port, uuid=$uuid, password=$password, sni=$sni, skip-cert-verify=true, alpn=h3"
@@ -27937,7 +28303,7 @@ _gen_user_share_link() {
         ss-legacy)
             link=$(gen_ss_legacy_link "$server_addr" "$display_port" "$method" "$credential" "$remark")
             ;;
-        hy2) link=$(gen_hy2_link "$server_addr" "$display_port" "$credential" "$sni" "$remark") ;;
+        hy2) link=$(gen_hy2_link "$server_addr" "$display_port" "$credential" "$sni" "$remark" "$(echo "$cfg" | jq -r '.obfs_password // empty')") ;;
         trojan) link=$(gen_trojan_link "$server_addr" "$display_port" "$credential" "$sni" "$remark") ;;
         trojan-ws) link=$(gen_trojan_ws_link "$server_addr" "$display_port" "$credential" "$sni" "$path" "$remark") ;;
         tuic) link=$(gen_tuic_link "$server_addr" "$display_port" "$credential" "$password" "$sni" "$remark") ;;
@@ -28738,11 +29104,6 @@ _set_user_expire_date() {
 # 更新 Xray/Sing-box 配置文件中的用户列表、用户级路由规则、链式代理和负载均衡并重载服务
 _regenerate_config() {
     local core="$1" proto="$2"
-    if [[ "$core" == "xray" && "$proto" == "ss-legacy" ]]; then
-        # SS 必须使用完整生成器，不能落入下面 VLESS clients 的局部更新。
-        rebuild_and_reload_xray
-        return $?
-    fi
     if _snell_managed "$proto"; then
         # Snell 数据库操作已处理对应实例，不能顺便启动其他手动停止的用户。
         return 0
@@ -28772,237 +29133,13 @@ _regenerate_config() {
         return 0
     fi
     
-    # 确定配置文件路径和服务名称
+    # Xray 同样使用完整生成器。Reality、XHTTP、WS 等多个 VLESS 入站各有自己的用户和 flow，
+    # 按 protocol 局部改写 clients 会把当前协议的用户覆盖到所有 VLESS 入站上。
     if [[ "$core" == "xray" ]]; then
-        config_file="$CFG/config.json"
-        service_name="vless-reality"
+        rebuild_and_reload_xray
+        return $?
     fi
-    
-    # 检查配置文件是否存在
-    if [[ ! -f "$config_file" ]]; then
-        _info "用户信息已保存到数据库"
-        return 0
-    fi
-    
-    # 从数据库读取用户列表
-    local db_users=$(db_get_field "$core" "$proto" "users")
-    local users_json=""
-    local xray_user_rules="[]"
-    local xray_balancer_rules="[]"
-    local needed_chain_nodes=""
-    local needed_balancer_groups=""
-    
-    if [[ -n "$db_users" && "$db_users" != "null" ]]; then
-        # 有用户列表，转换为 Xray 格式的 clients 数组
-        # email 格式为 用户名@协议，用于流量统计
-        users_json=$(echo "$db_users" | jq -c --arg proto "$proto" '[.[] | select(.enabled == true) | {id: .uuid, email: (.name + "@" + $proto), flow: "xtls-rprx-vision"}]' 2>/dev/null)
-        
-        # 生成用户级路由规则
-        while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-            local user_name=$(echo "$line" | jq -r '.name')
-            local user_routing=$(echo "$line" | jq -r '.routing // ""')
-            
-            [[ -z "$user_name" || -z "$user_routing" ]] && continue
-            
-            # user 字段需要匹配 clients 中的 email 格式：用户名@协议
-            local user_email="${user_name}@${proto}"
-            
-            case "$user_routing" in
-                direct)
-                    xray_user_rules=$(echo "$xray_user_rules" | jq --arg user "$user_email" \
-                        '. + [{"type": "field", "user": [$user], "outboundTag": "direct"}]')
-                    ;;
-                warp)
-                    xray_user_rules=$(echo "$xray_user_rules" | jq --arg user "$user_email" \
-                        '. + [{"type": "field", "user": [$user], "outboundTag": "warp"}]')
-                    ;;
-                chain:*)
-                    local node_name="${user_routing#chain:}"
-                    xray_user_rules=$(echo "$xray_user_rules" | jq --arg user "$user_email" --arg tag "chain-${node_name}-prefer-ipv4" \
-                        '. + [{"type": "field", "user": [$user], "outboundTag": $tag}]')
-                    needed_chain_nodes="$needed_chain_nodes $node_name"
-                    ;;
-                balancer:*)
-                    local group_name="${user_routing#balancer:}"
-                    # 负载均衡使用 balancerTag 而不是 outboundTag
-                    xray_balancer_rules=$(echo "$xray_balancer_rules" | jq --arg user "$user_email" --arg tag "$group_name" \
-                        '. + [{"type": "field", "user": [$user], "balancerTag": $tag}]')
-                    needed_balancer_groups="$needed_balancer_groups $group_name"
-                    ;;
-            esac
-        done < <(echo "$db_users" | jq -c '.[] | select(.enabled == true and .routing != null and .routing != "")')
-    else
-        # 使用默认 UUID
-        local default_uuid=$(db_get_field "$core" "$proto" "uuid")
-        if [[ -n "$default_uuid" ]]; then
-            users_json="[{\"id\": \"$default_uuid\", \"email\": \"default@${proto}\", \"flow\": \"xtls-rprx-vision\"}]"
-        fi
-    fi
-    
-    # 从数据库读取链式代理节点配置
-    local chain_outbounds="[]"
-    if [[ -n "$needed_chain_nodes" && -f "$DB_FILE" ]]; then
-        for node_name in $needed_chain_nodes; do
-            local node_config=$(jq -r --arg n "$node_name" '.chain_proxy.nodes[] | select(.name == $n)' "$DB_FILE" 2>/dev/null)
-            if [[ -n "$node_config" ]]; then
-                local node_type=$(echo "$node_config" | jq -r '.type')
-                local server=$(echo "$node_config" | jq -r '.server')
-                local port=$(echo "$node_config" | jq -r '.port')
-                local username=$(echo "$node_config" | jq -r '.username // ""')
-                local password=$(echo "$node_config" | jq -r '.password // ""')
-                
-                if [[ "$node_type" == "socks" ]]; then
-                    local outbound="{\"tag\": \"chain-${node_name}-prefer-ipv4\", \"protocol\": \"socks\", \"settings\": {\"servers\": [{\"address\": \"$server\", \"port\": $port"
-                    if [[ -n "$username" && -n "$password" ]]; then
-                        outbound="$outbound, \"users\": [{\"user\": \"$username\", \"pass\": \"$password\"}]"
-                    fi
-                    outbound="$outbound}]}}"
-                    chain_outbounds=$(echo "$chain_outbounds" | jq --argjson ob "$outbound" '. + [$ob]')
-                fi
-            fi
-        done
-    fi
-    
-    # 从数据库读取负载均衡组配置
-    local xray_balancers="[]"
-    if [[ -n "$needed_balancer_groups" && -f "$DB_FILE" ]]; then
-        for group_name in $needed_balancer_groups; do
-            local group_config=$(jq -r --arg n "$group_name" '.balancer_groups[] | select(.name == $n)' "$DB_FILE" 2>/dev/null)
-            if [[ -n "$group_config" ]]; then
-                local strategy=$(echo "$group_config" | jq -r '.strategy // "random"')
-                local nodes=$(echo "$group_config" | jq -r '.nodes[]' 2>/dev/null)
-                
-                # 构建 selector 列表（每个节点对应一个 outbound tag）
-                local selectors="[]"
-                for node in $nodes; do
-                    selectors=$(echo "$selectors" | jq --arg s "proxy-${node}" '. + [$s]')
-                    # 确保这些节点也被添加到 chain_outbounds
-                    needed_chain_nodes="$needed_chain_nodes $node"
-                done
-                
-                # 构建 balancer
-                local balancer="{\"tag\": \"$group_name\", \"selector\": $selectors, \"strategy\": {\"type\": \"$strategy\"}}"
-                xray_balancers=$(echo "$xray_balancers" | jq --argjson b "$balancer" '. + [$b]')
-            fi
-        done
-        
-        # 重新生成需要的链式代理节点 outbounds
-        chain_outbounds="[]"
-        for node_name in $needed_chain_nodes; do
-            # 检查是否已添加
-            local exists=$(echo "$chain_outbounds" | jq --arg t "chain-${node_name}-prefer-ipv4" '[.[] | select(.tag == $t)] | length')
-            [[ "$exists" != "0" ]] && continue
-            
-            local node_config=$(jq -r --arg n "$node_name" '.chain_proxy.nodes[] | select(.name == $n)' "$DB_FILE" 2>/dev/null)
-            if [[ -n "$node_config" ]]; then
-                local node_type=$(echo "$node_config" | jq -r '.type')
-                local server=$(echo "$node_config" | jq -r '.server')
-                local port=$(echo "$node_config" | jq -r '.port')
-                local username=$(echo "$node_config" | jq -r '.username // ""')
-                local password=$(echo "$node_config" | jq -r '.password // ""')
-                
-                if [[ "$node_type" == "socks" ]]; then
-                    local outbound="{\"tag\": \"chain-${node_name}-prefer-ipv4\", \"protocol\": \"socks\", \"settings\": {\"servers\": [{\"address\": \"$server\", \"port\": $port"
-                    if [[ -n "$username" && -n "$password" ]]; then
-                        outbound="$outbound, \"users\": [{\"user\": \"$username\", \"pass\": \"$password\"}]"
-                    fi
-                    outbound="$outbound}]}}"
-                    chain_outbounds=$(echo "$chain_outbounds" | jq --argjson ob "$outbound" '. + [$ob]')
-                fi
-            fi
-        done
-    fi
-    
-    # 合并 outboundTag 规则和 balancerTag 规则
-    local all_user_rules=$(echo "$xray_user_rules" | jq --argjson br "$xray_balancer_rules" '. + $br')
-    
-    # 更新配置文件
-    if [[ -n "$users_json" ]]; then
-        local tmp=$(mktemp)
-        
-        # 使用 jq 更新配置
-        if jq --argjson clients "$users_json" \
-              --argjson user_rules "$all_user_rules" \
-              --argjson chain_obs "$chain_outbounds" \
-              --argjson balancers "$xray_balancers" '
-            # 更新 clients (通过 protocol 查找 VLESS inbound，避免索引问题)
-            (.inbounds[] | select(.protocol == "vless")).settings.clients = $clients |
-            
-            # 确保 routing 结构存在
-            if .routing == null then .routing = {"domainStrategy": "AsIs", "rules": []} else . end |
-            if .routing.rules == null then .routing.rules = [] else . end |
-            
-            # 确保 api 和 stats 存在（用于流量统计）
-            if .api == null then .api = {"tag": "api", "services": ["StatsService"]} else . end |
-            if .stats == null then .stats = {} else . end |
-            if .policy == null then .policy = {"system": {"statsInboundUplink": true, "statsInboundDownlink": true}, "levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}}} else . end |
-            if .policy.system == null then .policy.system = {"statsInboundUplink": true, "statsInboundDownlink": true} else . end |
-            if .policy.levels == null then .policy.levels = {"0": {"statsUserUplink": true, "statsUserDownlink": true}} else . end |
-            if .policy.levels["0"] == null then .policy.levels["0"] = {"statsUserUplink": true, "statsUserDownlink": true} else . end |
-            .policy.system.statsInboundUplink = true |
-            .policy.system.statsInboundDownlink = true |
-            .policy.levels["0"].statsUserUplink = true |
-            .policy.levels["0"].statsUserDownlink = true |
-            
-            # 确保有 API inbound（监听 127.0.0.1:10085）
-            if ([.inbounds[] | select(.tag == "api")] | length) == 0 then
-                .inbounds += [{"tag": "api", "listen": "127.0.0.1", "port": 10085, "protocol": "dokodemo-door", "settings": {"address": "127.0.0.1"}}]
-            else . end |
-            
-            # 确保有 API outbound
-            if ([.outbounds[] | select(.tag == "api")] | length) == 0 then
-                .outbounds += [{"tag": "api", "protocol": "blackhole", "settings": {}}]
-            else . end |
-            
-            # 添加链式代理 outbounds（先移除旧的 proxy-* outbounds）
-            .outbounds = ([.outbounds[] | select(.tag | startswith("proxy-") | not)] + $chain_obs) |
-            
-            # 添加/更新负载均衡器
-            if ($balancers | length) > 0 then
-                .routing.balancers = $balancers
-            else . end |
-            
-            # 确保 routing 中有 API 规则
-            if ([.routing.rules[]? | select(.inboundTag != null and (.inboundTag | contains(["api"])))] | length) == 0 then
-                .routing.rules = [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}] + (.routing.rules // [])
-            else . end |
-            
-            # 更新用户级路由规则
-            # 用户级规则优先于全局规则：API规则 > 用户规则 > 其他规则
-            .routing.rules = (
-                # 1. API 规则必须在最前
-                [.routing.rules[]? | select(.inboundTag != null and (.inboundTag | contains(["api"])))] +
-                # 2. 用户级路由规则（高优先级）
-                $user_rules +
-                # 3. 其他规则（全局规则等）
-                [.routing.rules[]? | select(
-                    (.user == null or (.user | type) != "array") and
-                    (.inboundTag == null or (.inboundTag | contains(["api"])) | not)
-                )]
-            )
-        ' "$config_file" > "$tmp" 2>/dev/null; then
-            mv "$tmp" "$config_file"
-        else
-            rm -f "$tmp"
-            # 如果完整更新失败，至少尝试更新 clients
-            tmp=$(mktemp)
-            if jq --argjson clients "$users_json" '(.inbounds[] | select(.protocol == "vless")).settings.clients = $clients' "$config_file" > "$tmp" 2>/dev/null; then
-                mv "$tmp" "$config_file"
-            else
-                rm -f "$tmp"
-            fi
-        fi
-    fi
-    
     _info "用户信息已保存到数据库"
-    
-    # 重载服务使配置生效
-    if [[ "$DISTRO" == "alpine" ]]; then
-        rc-service "$service_name" restart 2>/dev/null || true
-    elif systemctl is-active --quiet "$service_name" 2>/dev/null; then
-        systemctl reload "$service_name" 2>/dev/null || systemctl restart "$service_name" 2>/dev/null
-    fi
 }
 
 # 选择可绑定 Telegram 的受管用户；只有数据库 users 数组中的账号可绑定。
