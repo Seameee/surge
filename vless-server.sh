@@ -35,7 +35,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="3.7.7"
+readonly VERSION="3.7.8-preview.1"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/Seameee/surge"
 readonly SCRIPT_REPO="Seameee/surge"
@@ -4977,6 +4977,9 @@ generate_xray_config() {
         _warn "以下协议配置失败: $failed_protocols"
     fi
     
+    # ss2022 的导出链接要跟着用户列表走，否则 join 文件里留着不可用的单用户 PSK
+    _refresh_ss2022_join 2>/dev/null || _warn "SS2022 分享链接刷新失败，导出文件可能已过期"
+
     _ok "Xray 配置生成成功 ($success_count 个协议)"
     return 0
 }
@@ -5601,21 +5604,36 @@ add_xray_inbound_v2() {
                 '{port:$port, listen:$listen_addr, protocol:"shadowsocks", settings:$settings, tag:$tag}' > "$tmp_inbound"
             ;;
         ss2022)
+            # SS2022 多用户：settings.password 是服务端 PSK，clients[].password 是各用户 PSK，
+            # 客户端必须用 "服务端PSK:用户PSK" 才能握手成功。
+            # 只有数据库里存在 users 数组时才进入多用户模式；旧数据没有 users 数组，
+            # 必须继续按单用户 PSK 服务，否则 db_get_users_stats 造出来的默认用户
+            # 会把服务端 PSK 当成用户 PSK 塞进 clients，现有客户端立刻全部失效。
+            local ss2022_clients="[]"
+            if jq -e '(.users | type) == "array"' <<< "$cfg" >/dev/null 2>&1; then
+                ss2022_clients=$(gen_xray_ss2022_clients "ss2022")
+            fi
+            if ! jq -e 'type == "array"' <<< "$ss2022_clients" >/dev/null 2>&1; then
+                _err "SS2022 用户列表生成失败"
+                rm -f "$tmp_inbound"
+                return 1
+            fi
             jq -n \
                 --argjson port "$port" \
                 --arg method "$method" \
                 --arg password "$password" \
+                --argjson clients "$ss2022_clients" \
                 --arg tag "$inbound_tag" \
                 --arg listen_addr "$listen_addr" \
             '{
                 port: $port,
                 listen: $listen_addr,
                 protocol: "shadowsocks",
-                settings: {
+                settings: ({
                     method: $method,
                     password: $password,
                     network: "tcp,udp"
-                },
+                } + (if ($clients | length) > 0 then {clients: $clients} else {} end)),
                 tag: $tag
             }' > "$tmp_inbound"
             ;;
@@ -7522,11 +7540,49 @@ gen_vless_vision_link() {
 }
 
 gen_ss2022_link() {
-    local ip="$1" port="$2" method="$3" password="$4" country="${5:-}"
+    local ip="$1" port="$2" method="$3" password="$4" country="${5:-}" server_psk="${6:-}" user_label="${7:-}"
     local ip_suffix=$(get_ip_suffix "$ip")
-    local name="${country:+${country}-}SS2022${ip_suffix:+-${ip_suffix}}"
-    local userinfo=$(printf '%s:%s' "$method" "$password" | base64 -w 0 2>/dev/null || printf '%s:%s' "$method" "$password" | base64)
+    local name="${country:+${country}-}SS2022${user_label:+-${user_label}}${ip_suffix:+-${ip_suffix}}"
+    # SS2022 多用户模式：客户端 PSK 必须是 "服务端PSK:用户PSK"，
+    # 只写用户那一段服务端认不出来，握手必然失败。
+    local credential="$password"
+    [[ -n "$server_psk" ]] && credential="${server_psk}:${password}"
+    local userinfo=$(printf '%s:%s' "$method" "$credential" | base64 -w 0 2>/dev/null || printf '%s:%s' "$method" "$credential" | base64)
     printf '%s\n' "ss://${userinfo}@${ip}:${port}#${name}"
+}
+
+# SS2022 进入多用户后，安装时写进 ss2022.join 的单用户链接（只有服务端 PSK）就失效了。
+# 用户增删/启停都会重建配置，这里同步重算导出文件：优先 default 用户，其次第一个启用用户。
+_refresh_ss2022_join() {
+    [[ -f "$CFG/config.json" ]] || return 0
+    grep -qx "ss2022" <<< "$(get_xray_protocols)" || return 0
+
+    local method port server_psk
+    method=$(db_get_field "xray" "ss2022" "method")
+    port=$(db_get_field "xray" "ss2022" "port")
+    server_psk=$(db_get_field "xray" "ss2022" "password")
+    [[ -z "$method" || -z "$port" || -z "$server_psk" ]] && return 0
+
+    local name uuid used quota enabled user_port routing expire
+    local selected_name="" selected_psk=""
+    while IFS='|' read -r name uuid used quota enabled user_port routing expire; do
+        [[ -z "$name" || -z "$uuid" || "$enabled" != "true" ]] && continue
+        if [[ "$name" == "default" ]]; then
+            selected_name="$name"; selected_psk="$uuid"
+            break
+        fi
+        if [[ -z "$selected_psk" ]]; then
+            selected_name="$name"; selected_psk="$uuid"
+        fi
+    done <<< "$(db_get_users_stats "xray" "ss2022" 2>/dev/null)"
+
+    if [[ -z "$selected_psk" ]]; then
+        _save_join_info "ss2022" "SS2022|%s|$port|$method|$server_psk" \
+            gen_ss2022_link "%s" "$port" "$method" "$server_psk" || return 1
+    else
+        _save_join_info "ss2022" "SS2022|%s|$port|$method|$server_psk:$selected_psk" \
+            gen_ss2022_link "%s" "$port" "$method" "$selected_psk" "" "$server_psk" "$selected_name" || return 1
+    fi
 }
 
 gen_ss_legacy_link() {
@@ -28768,6 +28824,28 @@ _add_user() {
         _info "更新配置..."
         _regenerate_config "$core" "$proto"
         
+
+        # SS2022 多用户：节点密码是 "服务端PSK:用户PSK" 拼接，必须当场给出，
+        # 否则服务端虽然认了这个用户，用户却拿不到能连的节点。
+        if [[ "$proto" == "ss2022" ]]; then
+            local ss_server_psk ss_method ss_port ss_v4 ss_v6 ss_ip ss_fmt
+            ss_server_psk=$(db_get_field "$core" "$proto" "password")
+            ss_method=$(db_get_field "$core" "$proto" "method")
+            ss_port=$(db_get_field "$core" "$proto" "port")
+            if [[ -n "$ss_server_psk" && -n "$ss_method" && -n "$ss_port" ]]; then
+                IFS='|' read -r ss_v4 ss_v6 <<< "$(get_connection_addresses)"
+                echo ""
+                _line
+                _info "用户 $name 的 SS2022 节点（密码 = 服务端PSK:用户PSK）"
+                for ss_ip in "$ss_v4" "$ss_v6"; do
+                    [[ -z "$ss_ip" ]] && continue
+                    ss_fmt=$ss_ip
+                    [[ "$ss_ip" == *:* ]] && ss_fmt="[$ss_ip]"
+                    gen_ss2022_link "$ss_fmt" "$ss_port" "$ss_method" "$uuid" "" "$ss_server_psk" "$name"
+                done
+                _line
+            fi
+        fi
         _ok "配置已更新"
     else
         _err "添加失败"
